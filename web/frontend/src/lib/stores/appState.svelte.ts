@@ -1597,11 +1597,11 @@ export class AppState {
   setTableMode(tabId: string, mode: TableMode) {
     const tab = this.tabs.find((t) => t.id === tabId);
     if (tab) {
-      tab.tableMode = mode;
-      this.tabs = [...this.tabs];
+      this.patchTab(tabId, { tableMode: mode });
       this.saveTabsState();
       if (mode === 'data' && (!tab.activeResult || !tab.activeResult.rows?.length)) {
-        this.loadTableData(tab);
+        const updated = this.tabs.find((t) => t.id === tabId) || tab;
+        this.loadTableData(updated);
       }
     }
   }
