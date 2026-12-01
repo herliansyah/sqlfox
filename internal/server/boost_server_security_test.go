@@ -663,12 +663,37 @@ func TestRemoteHostFileSQLHardBlock(t *testing.T) {
 		return rec
 	}
 
+	marshalPayload := func(payload map[string]any) string {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		return string(raw)
+	}
+
 	blockedPayloads := []string{
-		fmt.Sprintf(`{"sql":"ATTACH DATABASE '%s' AS x","confirmed":true,"challenge_input":":memory:","remote_request":false}`, filepath.Join(dir, "config.db")),
+		marshalPayload(map[string]any{
+			"sql":             fmt.Sprintf("ATTACH DATABASE '%s' AS x", filepath.Join(dir, "config.db")),
+			"confirmed":       true,
+			"challenge_input": ":memory:",
+			"remote_request":  false,
+		}),
 		`{"sql":"DETACH DATABASE x","confirmed":true,"challenge_input":":memory:"}`,
-		fmt.Sprintf(`{"sql":"VACUUM INTO '%s'","confirmed":true,"challenge_input":":memory:"}`, filepath.Join(dir, "leak.db")),
-		fmt.Sprintf(`{"sql":"SELECT 1; ATTACH DATABASE '%s' AS x","confirmed":true,"challenge_input":":memory:"}`, filepath.Join(dir, "config.db")),
-		fmt.Sprintf(`{"sql":"/* c */ VACUUM INTO '%s'","confirmed":true,"challenge_input":":memory:"}`, filepath.Join(dir, "leak2.db")),
+		marshalPayload(map[string]any{
+			"sql":             fmt.Sprintf("VACUUM INTO '%s'", filepath.Join(dir, "leak.db")),
+			"confirmed":       true,
+			"challenge_input": ":memory:",
+		}),
+		marshalPayload(map[string]any{
+			"sql":             fmt.Sprintf("SELECT 1; ATTACH DATABASE '%s' AS x", filepath.Join(dir, "config.db")),
+			"confirmed":       true,
+			"challenge_input": ":memory:",
+		}),
+		marshalPayload(map[string]any{
+			"sql":             fmt.Sprintf("/* c */ VACUUM INTO '%s'", filepath.Join(dir, "leak2.db")),
+			"confirmed":       true,
+			"challenge_input": ":memory:",
+		}),
 	}
 
 	for _, payload := range blockedPayloads {
