@@ -45,6 +45,19 @@ func (s *Server) handleInspectQuery(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func explainErrorStatus(err error) int {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout
+	}
+	if errors.Is(err, context.Canceled) {
+		return http.StatusRequestTimeout
+	}
+	if errors.Is(err, driver.ErrInvalidQuery) || errors.Is(err, driver.ErrExplainTarget) {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
 func (s *Server) handleExplainQuery(w http.ResponseWriter, r *http.Request) {
 	connID := r.PathValue("id")
 	sess, err := s.sessionMgr.GetSession(connID)
@@ -84,7 +97,7 @@ func (s *Server) handleExplainQuery(w http.ResponseWriter, r *http.Request) {
 
 	plan, err := sess.Session.Explain(ctx, explainSQL)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "explain failed: "+err.Error())
+		writeError(w, explainErrorStatus(err), "explain failed: "+err.Error())
 		return
 	}
 	if plan == nil {

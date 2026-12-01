@@ -3,7 +3,9 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	gomysql "github.com/go-sql-driver/mysql"
 	"github.com/herliansyah/sqlfox/internal/driver"
 	"strings"
 	"time"
@@ -533,6 +535,10 @@ func (s *MySQLSession) Explain(ctx context.Context, querySQL string) (*driver.Ex
 	// Classic tabular EXPLAIN (always supported)
 	rows, err := conn.QueryContext(ctx, "EXPLAIN "+cleanedSQL)
 	if err != nil {
+		var me *gomysql.MySQLError
+		if errors.As(err, &me) && me.Number < 2000 && !strings.HasPrefix(string(me.SQLState[:]), "08") {
+			return nil, fmt.Errorf("%w: %w", driver.ErrInvalidQuery, err)
+		}
 		return nil, err
 	}
 	defer rows.Close()
