@@ -347,7 +347,11 @@ func (s *PostgresSession) InspectFastCatalog(ctx context.Context) (map[string][]
 	ORDER BY table_schema, table_name, ordinal_position;
 	`
 	cRows, cErr := s.db.QueryContext(ctx, colQuery)
-	if cErr == nil {
+	if cErr != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("failed to inspect catalog columns: %w", ctx.Err())
+		}
+	} else {
 		defer cRows.Close()
 		for cRows.Next() {
 			var schemaName, tblName, colName, colType, isNullable, colDefault string

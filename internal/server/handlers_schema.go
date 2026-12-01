@@ -110,12 +110,16 @@ func (s *Server) handleGetFastCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
 	catalog, err := sess.Session.InspectFastCatalog(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to inspect fast catalog: "+err.Error())
+		status := http.StatusInternalServerError
+		if errors.Is(err, context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+		}
+		writeError(w, status, "failed to inspect fast catalog: "+err.Error())
 		return
 	}
 
