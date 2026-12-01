@@ -295,6 +295,19 @@ func TestServer_API_Lifecycle(t *testing.T) {
 		t.Fatalf("expected non-nil Advisor in explainResult")
 	}
 
+	// 12a. Invalid SQL / missing table / non-explainable statement must return 400, not 500.
+	for _, badSQL := range []string{"SELEC 1", "SELECT * FROM no_such_table_xyz", "SET foo = 1"} {
+		badBody, _ := json.Marshal(map[string]string{"sql": badSQL, "database": targetDB})
+		badResp, err := client.Post(fmt.Sprintf("%s/api/session/%s/explain", ts.URL, savedConn.ID), "application/json", bytes.NewReader(badBody))
+		if err != nil {
+			t.Fatalf("POST /explain(%q) failed: %v", badSQL, err)
+		}
+		badResp.Body.Close()
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST /explain(%q) status = %d; want %d", badSQL, badResp.StatusCode, http.StatusBadRequest)
+		}
+	}
+
 	// 12b. Test Standalone Advise endpoint
 	advisePayload := map[string]string{
 		"sql":      "SELECT * FROM products WHERE price > 50.0 ORDER BY title ASC;",

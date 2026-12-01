@@ -156,6 +156,8 @@ function resolveDialect(dialect?: string) {
   return MySQL;
 }
 
+const normalizeDoc = (doc: string) => doc.replace(/\r\n?/g, '\n');
+
 function badge(completion: Completion): HTMLElement | null {
   const kind = (completion as Completion & { kind?: string }).kind;
   if (!kind) return null;
@@ -172,7 +174,7 @@ export function codemirror(node: HTMLElement, options: CodeMirrorOptions) {
   let flashTimer: ReturnType<typeof setTimeout> | undefined;
   // ponytail: cache the last known document so the reactive update path never
   // re-materialises the whole document string on every keystroke.
-  let lastKnownDoc = options.doc || '';
+  let lastKnownDoc = normalizeDoc(options.doc || '');
   const dialectCompartment = new Compartment();
   const readOnlyCompartment = new Compartment();
   const placeholderCompartment = new Compartment();
@@ -195,8 +197,9 @@ export function codemirror(node: HTMLElement, options: CodeMirrorOptions) {
   };
 
   const replaceRange = (from: number, to: number, value: string) => {
-    const end = from + value.length;
-    view.dispatch({ changes: { from, to, insert: value }, selection: { anchor: end }, scrollIntoView: true });
+    const normalized = normalizeDoc(value);
+    const end = from + normalized.length;
+    view.dispatch({ changes: { from, to, insert: normalized }, selection: { anchor: end }, scrollIntoView: true });
   };
 
   const controller: CodeMirrorController = {
@@ -377,9 +380,10 @@ export function codemirror(node: HTMLElement, options: CodeMirrorOptions) {
   });
 
   function makeState(doc: string): EditorState {
+    const normalized = normalizeDoc(doc);
     return EditorState.create({
-      doc,
-      selection: { anchor: doc.length },
+      doc: normalized,
+      selection: { anchor: normalized.length },
       extensions: [
         lineNumbers(), highlightActiveLineGutter(), highlightSpecialChars(), history(), drawSelection(), dropCursor(),
         EditorState.allowMultipleSelections.of(true), rectangularSelection(), crosshairCursor(), indentOnInput(),
@@ -432,21 +436,20 @@ export function codemirror(node: HTMLElement, options: CodeMirrorOptions) {
       }
 
       // Reconcile the document for both the active tab and restored tabs.
-      const nextDoc = next.doc || '';
+      const nextDoc = normalizeDoc(next.doc || '');
       if (nextDoc !== lastKnownDoc) {
-        const doc = nextDoc;
         const selection = view.state.selection;
         const ranges = selection.ranges.map((range) => EditorSelection.range(
-          Math.min(range.anchor, doc.length),
-          Math.min(range.head, doc.length),
+          Math.min(range.anchor, nextDoc.length),
+          Math.min(range.head, nextDoc.length),
         ));
         view.dispatch({
-          changes: { from: 0, to: view.state.doc.length, insert: doc },
+          changes: { from: 0, to: view.state.doc.length, insert: nextDoc },
           selection: EditorSelection.create(ranges, selection.mainIndex),
           scrollIntoView: true,
           annotations: externalDoc.of(true),
         });
-        lastKnownDoc = doc;
+        lastKnownDoc = nextDoc;
       }
 
       if (switched || next.dialect !== previousDialect) {

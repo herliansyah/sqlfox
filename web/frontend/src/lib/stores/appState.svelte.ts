@@ -671,7 +671,8 @@ export class AppState {
     this.clientTelemetryInstalled = true;
 
     this.boundErrorHandler = (evt: ErrorEvent) => {
-      const msg = evt.message || 'Uncaught frontend error';
+      const msg = evt.message || evt.error?.message || 'Uncaught frontend error';
+      if (msg.startsWith('ResizeObserver loop')) return;
       const stack = evt.error?.stack || (evt.filename ? `${evt.filename}:${evt.lineno}:${evt.colno}` : '');
       api.reportClientLog({ level: 'error', module: 'frontend', message: msg, stack });
     };

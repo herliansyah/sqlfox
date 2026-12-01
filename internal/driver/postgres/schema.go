@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/herliansyah/sqlfox/internal/driver"
+	"github.com/jackc/pgx/v5/pgconn"
 	"strings"
 	"time"
 )
@@ -345,7 +347,11 @@ func (s *PostgresSession) InspectFastCatalog(ctx context.Context) (map[string][]
 	ORDER BY table_schema, table_name, ordinal_position;
 	`
 	cRows, cErr := s.db.QueryContext(ctx, colQuery)
-	if cErr == nil {
+	if cErr != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("failed to inspect catalog columns: %w", ctx.Err())
+		}
+	} else {
 		defer cRows.Close()
 		for cRows.Next() {
 			var schemaName, tblName, colName, colType, isNullable, colDefault string
@@ -512,6 +518,14 @@ func (s *PostgresSession) Explain(ctx context.Context, querySQL string) (*driver
 		return rows.Err()
 	})
 	if err != nil {
+		var pe *pgconn.PgError
+		if errors.As(err, &pe) && len(pe.Code) >= 2 {
+			switch pe.Code[:2] {
+			case "08", "53", "57", "58", "XX":
+			default:
+				return nil, fmt.Errorf("%w: %w", driver.ErrInvalidQuery, err)
+			}
+		}
 		return nil, err
 	}
 

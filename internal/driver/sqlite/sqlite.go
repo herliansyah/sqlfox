@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -12,7 +13,7 @@ import (
 
 	"github.com/herliansyah/sqlfox/internal/driver"
 
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 )
 
 func init() {
@@ -509,6 +510,13 @@ func (s *SQLiteSession) Explain(ctx context.Context, querySQL string) (*driver.E
 
 	rows, err := s.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+cleanedSQL)
 	if err != nil {
+		var se *sqlite.Error
+		if errors.As(err, &se) {
+			switch se.Code() {
+			case 1, 21, 23, 25: // SQLITE_ERROR, SQLITE_MISUSE, SQLITE_AUTH, SQLITE_RANGE
+				return nil, fmt.Errorf("%w: %w", driver.ErrInvalidQuery, err)
+			}
+		}
 		return nil, err
 	}
 	defer rows.Close()

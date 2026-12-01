@@ -12,6 +12,7 @@ var (
 	ErrUnsupportedDriver   = errors.New("unsupported database driver")
 	ErrSessionClosed       = errors.New("database session is closed")
 	ErrFeatureNotSupported = errors.New("feature not supported by this database driver")
+	ErrInvalidQuery        = errors.New("invalid query")
 )
 
 // Driver manages database connection dialing.

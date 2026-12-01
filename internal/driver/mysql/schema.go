@@ -3,7 +3,9 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	gomysql "github.com/go-sql-driver/mysql"
 	"github.com/herliansyah/sqlfox/internal/driver"
 	"strings"
 	"time"
@@ -398,7 +400,11 @@ func (s *MySQLSession) InspectFastCatalog(ctx context.Context) (map[string][]dri
 	ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION;
 	`
 	cRows, cErr := s.db.QueryContext(ctx, colQuery)
-	if cErr == nil {
+	if cErr != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("failed to inspect catalog columns: %w", ctx.Err())
+		}
+	} else {
 		defer cRows.Close()
 		for cRows.Next() {
 			var schemaName, tblName, colName, colType, isNullable, colKey, colDefault, extra string
@@ -533,6 +539,10 @@ func (s *MySQLSession) Explain(ctx context.Context, querySQL string) (*driver.Ex
 	// Classic tabular EXPLAIN (always supported)
 	rows, err := conn.QueryContext(ctx, "EXPLAIN "+cleanedSQL)
 	if err != nil {
+		var me *gomysql.MySQLError
+		if errors.As(err, &me) && me.Number < 2000 && !strings.HasPrefix(string(me.SQLState[:]), "08") {
+			return nil, fmt.Errorf("%w: %w", driver.ErrInvalidQuery, err)
+		}
 		return nil, err
 	}
 	defer rows.Close()
