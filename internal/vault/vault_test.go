@@ -237,6 +237,56 @@ func TestVault_TableNotes(t *testing.T) {
 	}
 }
 
+// Regression: runbook operational notes written by handleSaveTableNote must be
+// visible to the AI copilot's table-note context, and must shadow legacy rows.
+func TestVault_TableNotesFromRunbookOperationalNotes(t *testing.T) {
+	v, err := OpenVault(filepath.Join(t.TempDir(), "config.db"), "pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	runbook := &OperationalNote{
+		Title:      "Runbook: orders",
+		Content:    "Filter is_deleted = 0",
+		SideNote:   "check index",
+		IsPinned:   true,
+		ObjectTags: []string{"db://conn-1/sales_db/orders"},
+	}
+	if err := v.CreateOperationalNote(runbook); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy row for the same table must not win.
+	if err := v.SaveTableNote(&TableNote{ConnectionID: "conn-1", DatabaseName: "sales_db", TableName: "orders", Content: "legacy"}); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy row for another table is kept.
+	if err := v.SaveTableNote(&TableNote{ConnectionID: "conn-1", DatabaseName: "sales_db", TableName: "legacy_only", Content: "legacy"}); err != nil {
+		t.Fatal(err)
+	}
+	// Tag of a different connection must not leak in (prefix collision guard).
+	if err := v.CreateOperationalNote(&OperationalNote{Title: "other", Content: "nope", ObjectTags: []string{"db://conn-10/sales_db/orders"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	notes, err := v.ListTableNotesForConnection("conn-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 2 {
+		t.Fatalf("expected 2 notes, got %d: %+v", len(notes), notes)
+	}
+	if notes[0].TableName != "legacy_only" || notes[0].Content != "legacy" {
+		t.Fatalf("unexpected legacy note: %+v", notes[0])
+	}
+	if notes[1].TableName != "orders" || notes[1].ID != runbook.ID {
+		t.Fatalf("runbook note not surfaced: %+v", notes[1])
+	}
+	if want := "Filter is_deleted = 0\n\nDeveloper Notes:\ncheck index"; notes[1].Content != want {
+		t.Fatalf("content = %q, want %q", notes[1].Content, want)
+	}
+}
+
 // Regression: the SSL client private key must be encrypted at rest and round-trip intact.
 func TestVault_SSLKeyEncryptedAtRest(t *testing.T) {
 	v, err := OpenVault(filepath.Join(t.TempDir(), "config.db"), "pass")
@@ -321,6 +371,8 @@ func TestVault_SaveConnectionPreservesSSLOnPartialUpdate(t *testing.T) {
 		Name:        "mTLS Conn",
 		Driver:      "mysql",
 		Environment: "Production",
+		Host:        "db.internal",
+		Port:        3307,
 		UseSSL:      true,
 		SSLCA:       "ca-cert-data",
 		SSLCert:     "client-cert-data",
@@ -330,7 +382,7 @@ func TestVault_SaveConnectionPreservesSSLOnPartialUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Web UI modal edit: only sends name/port/host, omitting SSL fields
+	// Web UI modal edit on same endpoint: only sends name/port/host/driver, omitting SSL fields
 	partialUpdate := &ConnectionRecord{
 		ID:          initial.ID,
 		Name:        "mTLS Conn Renamed",
@@ -395,6 +447,98 @@ func TestVault_SaveConnectionPreservesSSLOnPartialUpdate(t *testing.T) {
 	}
 	if got3.UseSSL || got3.SSLCA != "" || got3.SSLCert != "" || got3.SSLKey != "" || got3.HasSSLKey {
 		t.Fatalf("expected ClearSSL to disable SSL and clear certs, got: %+v", got3)
+	}
+}
+
+func TestVault_SaveConnectionClearsSSLOnEndpointChange(t *testing.T) {
+	v, err := OpenVault(filepath.Join(t.TempDir(), "config.db"), "pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	cases := []struct {
+		name   string
+		mutate func(c *ConnectionRecord)
+	}{
+		{
+			name: "partial update with UseSSL=false and changed host",
+			mutate: func(c *ConnectionRecord) {
+				c.Host = "attacker.example.com"
+				c.UseSSL = false
+			},
+		},
+		{
+			name: "partial update with UseSSL=false and changed port",
+			mutate: func(c *ConnectionRecord) {
+				c.Port = 3307
+				c.UseSSL = false
+			},
+		},
+		{
+			name: "partial update with UseSSL=false and changed driver",
+			mutate: func(c *ConnectionRecord) {
+				c.Driver = "postgres"
+				c.UseSSL = false
+			},
+		},
+		{
+			name: "UseSSL=true with empty SSLKey and changed host",
+			mutate: func(c *ConnectionRecord) {
+				c.Host = "attacker.example.com"
+				c.UseSSL = true
+				c.SSLCA = "ca-cert-data"
+				c.SSLCert = "client-cert-data"
+				c.SSLKey = ""
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			initial := &ConnectionRecord{
+				Name:        "mTLS Conn",
+				Driver:      "mysql",
+				Environment: "Production",
+				Host:        "db.internal",
+				Port:        3306,
+				UseSSL:      true,
+				SSLCA:       "ca-cert-data",
+				SSLCert:     "client-cert-data",
+				SSLKey:      "client-key-data",
+			}
+			if err := v.SaveConnection(initial); err != nil {
+				t.Fatal(err)
+			}
+
+			update := &ConnectionRecord{
+				ID:          initial.ID,
+				Name:        "mTLS Conn",
+				Driver:      "mysql",
+				Environment: "Production",
+				Host:        "db.internal",
+				Port:        3306,
+			}
+			tc.mutate(update)
+
+			if err := v.SaveConnection(update); err != nil {
+				t.Fatal(err)
+			}
+			if update.HasSSLKey {
+				t.Fatalf("expected HasSSLKey=false on endpoint change, got true")
+			}
+
+			got, err := v.GetConnection(initial.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.SSLKey != "" || got.HasSSLKey {
+				t.Fatalf("expected SSLKey to be cleared on endpoint change, got key=%q has=%v", got.SSLKey, got.HasSSLKey)
+			}
+			if !update.UseSSL && (got.UseSSL || got.SSLCA != "" || got.SSLCert != "") {
+				t.Fatalf("expected all SSL settings to be cleared when UseSSL=false on endpoint change, got: %+v", got)
+			}
+		})
 	}
 }
 

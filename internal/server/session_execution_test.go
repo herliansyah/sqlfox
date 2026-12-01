@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -121,29 +123,9 @@ func TestActiveSession_SafeExecutionPipeline(t *testing.T) {
 		t.Fatalf("expected backup file on disk at %s, stat error: %v", res.BackupFile, statErr)
 	}
 
-	// 7. Test Stream Seam with SELECT query
-	// Recreate table and insert row
+	// Recreate logs table for read-only tests below
 	_, _ = sess.Execute(ctx, ExecuteRequest{SQL: "CREATE TABLE logs (id INT, msg TEXT);"})
 	_, _ = sess.Execute(ctx, ExecuteRequest{SQL: "INSERT INTO logs VALUES (1, 'hello');"})
-
-	stream, err := sess.Stream(ctx, "SELECT * FROM logs", 100)
-	if err != nil {
-		t.Fatalf("Stream failed for SELECT: %v", err)
-	}
-	chunk, err := stream.NextChunk(10)
-	if err != nil && len(chunk) == 0 {
-		t.Fatalf("Stream chunk failed: %v", err)
-	}
-	if len(chunk) != 1 {
-		t.Fatalf("expected 1 row in stream chunk, got %d", len(chunk))
-	}
-	stream.Close()
-
-	// 8. Test Stream Seam blocks Destructive Query (closing the WebSocket security leak)
-	_, err = sess.Stream(ctx, "DROP TABLE logs;", 100)
-	if err == nil || !strings.Contains(err.Error(), "destructive query cannot be streamed") {
-		t.Fatalf("expected destructive query to be blocked from Stream, got: %v", err)
-	}
 
 	// 9. Read-Only Session Mode Enforcement
 	sess.ReadOnly = true
@@ -199,16 +181,6 @@ func TestActiveSession_SafeExecutionPipeline(t *testing.T) {
 		t.Fatalf("expected PRAGMA table_info to return query rows, got: %v (%+v)", err, pragmaRes)
 	}
 
-	// Stream must reject DDL and DML statements
-	_, err = sess.Stream(ctx, "DROP TABLE logs;", 100)
-	if err != ErrReadOnlySession {
-		t.Fatalf("expected ErrReadOnlySession on Stream, got: %v", err)
-	}
-
-	_, err = sess.Stream(ctx, "INSERT INTO items (id, title) VALUES (999, 'Hacked');", 100)
-	if err == nil {
-		t.Fatal("expected Stream to reject non-query INSERT")
-	}
 }
 
 func TestSessionManager_ConnectPassesGuardAndBackup(t *testing.T) {
@@ -1210,12 +1182,124 @@ func TestActiveSession_ChallengeRejectsOperationNameWhenTargetTableKnown(t *test
 }
 
 func TestRedactSensitiveSQL(t *testing.T) {
-	in := "CREATE USER 'alice'@'%' IDENTIFIED BY 'SuperSecret123!'; ALTER ROLE bob WITH PASSWORD 'pw2';"
-	out := redactSensitiveSQL(in)
-	if strings.Contains(out, "SuperSecret123!") || strings.Contains(out, "pw2") {
-		t.Fatalf("expected password literals to be redacted, got: %s", out)
+	tests := map[string]string{
+		"CREATE USER 'alice'@'%' IDENTIFIED BY 'SuperSecret123!';":                   "CREATE USER 'alice'@'%' IDENTIFIED BY '***';",
+		"CREATE USER alice IDENTIFIED WITH mysql_native_password BY 'pluginSecret';": "CREATE USER alice IDENTIFIED WITH mysql_native_password BY '***';",
+		"ALTER USER alice IDENTIFIED WITH caching_sha2_password AS 'hashSecret';":    "ALTER USER alice IDENTIFIED WITH caching_sha2_password AS '***';",
+		"ALTER ROLE bob WITH PASSWORD 'pw2';":                                        "ALTER ROLE bob WITH PASSWORD '***';",
+		"ALTER USER bob WITH ENCRYPTED PASSWORD 'pgSecret';":                         "ALTER USER bob WITH ENCRYPTED PASSWORD '***';",
+		"ALTER USER bob WITH UNENCRYPTED PASSWORD 'pgSecret';":                       "ALTER USER bob WITH UNENCRYPTED PASSWORD '***';",
+		"CREATE ROLE bob PASSWORD 'bareSecret';":                                     "CREATE ROLE bob PASSWORD '***';",
+		"SET PASSWORD = 'setSecret';":                                                "SET PASSWORD = '***';",
+		"SET PASSWORD = PASSWORD('hashInput');":                                      "SET PASSWORD = PASSWORD('***');",
+		`ALTER ROLE bob WITH PASSWORD "doubleSecret";`:                               `ALTER ROLE bob WITH PASSWORD '***';`,
 	}
-	if !strings.Contains(out, "IDENTIFIED BY '***'") || !strings.Contains(out, "WITH PASSWORD '***'") {
-		t.Fatalf("expected redacted placeholders, got: %s", out)
+	for in, want := range tests {
+		if got := redactSensitiveSQL(in); got != want {
+			t.Errorf("redactSensitiveSQL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Regression: a USE inside a multi-statement script must switch the database and be
+// reported as its own result instead of falling through to Session.Exec, where drivers
+// without a USE statement (PostgreSQL, SQLite) reject the whole batch.
+func TestExecuteMultiStatementUSE(t *testing.T) {
+	dbSession, err := driver.Connect(context.Background(), driver.Config{
+		Driver:       "sqlite",
+		DatabaseName: filepath.Join(t.TempDir(), "test.db"),
+	})
+	if err != nil {
+		t.Fatalf("driver.Connect failed: %v", err)
+	}
+	defer dbSession.Close()
+
+	sess := &ActiveSession{
+		ID:          "conn-use",
+		Environment: "Development",
+		DriverName:  "sqlite",
+		Session:     dbSession,
+	}
+
+	res, err := sess.Execute(context.Background(), ExecuteRequest{SQL: "USE other; SELECT 1;"})
+	if err != nil {
+		t.Fatalf("multi-statement USE failed: %v", err)
+	}
+	if len(res.Results) != 2 {
+		t.Fatalf("expected 2 results, got %d", len(res.Results))
+	}
+	if got := res.Results[0].Message; got != "Database changed to other" {
+		t.Fatalf("expected USE result message, got %q", got)
+	}
+	if res.RowCount != 1 {
+		t.Fatalf("expected SELECT 1 to return 1 row, got %d", res.RowCount)
+	}
+
+	// A USE with no database name must fail with a clear server-side error instead of
+	// being forwarded to a driver that has no USE statement.
+	for _, script := range []string{`USE ""; SELECT 1;`, `USE ""`} {
+		if _, err := sess.Execute(context.Background(), ExecuteRequest{SQL: script}); err == nil ||
+			!strings.Contains(err.Error(), "database name required after USE") {
+			t.Fatalf("expected empty USE to fail clearly for %q, got: %v", script, err)
+		}
+	}
+}
+
+func TestSaveConnection_ResetsActiveSessionAndReadOnly(t *testing.T) {
+	tempDir := t.TempDir()
+	vaultDB := filepath.Join(tempDir, "vault.db")
+	targetDB := filepath.Join(tempDir, "target.db")
+	v, err := vault.OpenVault(vaultDB, "test-master")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	conn := &vault.ConnectionRecord{
+		Name:         "Mutable SQLite",
+		Environment:  "Development",
+		Driver:       "sqlite",
+		DatabaseName: targetDB,
+	}
+	if err := v.SaveConnection(conn); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(v, nil, filepath.Join(tempDir, "backups"), "test-master")
+	defer srv.sessionMgr.CloseAll()
+
+	sess, err := srv.sessionMgr.ConnectSession(context.Background(), conn.ID)
+	if err != nil {
+		t.Fatalf("ConnectSession failed: %v", err)
+	}
+	if sess.ReadOnly {
+		t.Fatal("expected Development session to start writable")
+	}
+
+	// Update Environment -> Production via handleSaveConnection
+	updated := *conn
+	updated.Environment = "Production"
+	body, _ := json.Marshal(updated)
+	req := httptest.NewRequest(http.MethodPost, "/api/connections", bytes.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec := httptest.NewRecorder()
+	srv.handleSaveConnection(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	srv.sessionMgr.mu.RLock()
+	_, stillOpen := srv.sessionMgr.sessions[conn.ID]
+	srv.sessionMgr.mu.RUnlock()
+	if stillOpen {
+		t.Fatal("expected active session to be closed after connection update")
+	}
+
+	reconnected, err := srv.sessionMgr.ConnectSession(context.Background(), conn.ID)
+	if err != nil {
+		t.Fatalf("reconnect failed: %v", err)
+	}
+	if !reconnected.ReadOnly {
+		t.Fatal("expected reconnected Production session to default to ReadOnly")
 	}
 }

@@ -67,6 +67,9 @@ func (s *ActiveSession) ExecuteStream(ctx context.Context, req ExecuteRequest, w
 	if err != nil {
 		return nil, err
 	}
+	if req.RemoteRequest && hasRemoteBlockedHostFileOp(trimmedSQL, s.Environment, s.DriverName, targetDB) {
+		return nil, ErrRemoteHostFileSQLBlocked
+	}
 
 	// 2. Read-Only Enforcement
 	if s.IsReadOnly() && (!allQueries || inspection.IsDestructive) {
@@ -119,7 +122,7 @@ func (s *ActiveSession) ExecuteStream(ctx context.Context, req ExecuteRequest, w
 		limit = 100000
 	}
 
-	isMySQLFamily := strings.EqualFold(s.DriverName, "mysql") || strings.EqualFold(s.DriverName, "mariadb")
+	isMySQLFamily := driver.IsMySQLDriver(s.DriverName)
 
 	currentTx, streamAborted, streamReason := s.getTxStatus(req.TabID)
 	if streamAborted {

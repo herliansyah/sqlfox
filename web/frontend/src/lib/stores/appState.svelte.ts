@@ -140,6 +140,11 @@ export class AppState {
 
   // Staged Edits for Grid CRUD
   stagedEdits = $state<Record<string, StagedEdit>>({});
+
+  /** Single source of truth for staged-edit keys: grid highlight, inspector and stageEdit must agree. */
+  stagedEditKey(table: string, uid: string | number, cIdx: number, tabId = this.activeTab?.id): string {
+    return `${tabId || 'default'}:${table}:${uid}:${cIdx}`;
+  }
   gridRowUids = new WeakMap<object, number>();
   private nextRowUid = 1;
   private clientIdSeq = 0;
@@ -379,7 +384,8 @@ export class AppState {
   isProduction = $derived(this.activeConnection?.environment === 'Production');
   isStaging = $derived(this.activeConnection?.environment === 'Staging');
   stagedCount = $derived(
-    Object.keys(this.stagedEdits).length + (this.activeTab?.stagedDraftRows?.length || 0)
+    Object.values(this.stagedEdits).filter((e) => e.tabId === this.activeTab?.id).length +
+      (this.activeTab?.stagedDraftRows?.length || 0)
   );
 
   filteredTables = $derived.by(() => {
@@ -1272,7 +1278,7 @@ export class AppState {
     if (!inserted) {
       const tab = this.activeTab;
       if (tab && !tab.isTableViewer && !tab.isProcesslist && !tab.isErdCanvas) {
-        tab.sql += sql;
+        this.patchTab(tab.id, { sql: tab.sql + sql });
       } else {
         this.addTab(`${title.replace(/[^a-zA-Z0-9_-]/g, '_')}.sql`, sql);
       }
@@ -1591,11 +1597,11 @@ export class AppState {
   setTableMode(tabId: string, mode: TableMode) {
     const tab = this.tabs.find((t) => t.id === tabId);
     if (tab) {
-      tab.tableMode = mode;
-      this.tabs = [...this.tabs];
+      this.patchTab(tabId, { tableMode: mode });
       this.saveTabsState();
       if (mode === 'data' && (!tab.activeResult || !tab.activeResult.rows?.length)) {
-        this.loadTableData(tab);
+        const updated = this.tabs.find((t) => t.id === tabId) || tab;
+        this.loadTableData(updated);
       }
     }
   }
@@ -1744,9 +1750,9 @@ export class AppState {
     if (!this.activeSessionId) return;
     try {
       const res = await api.getTableDDL(this.activeSessionId, tableName);
-      if (res && res.ddl) newTab.sql = res.ddl;
+      if (res?.ddl) this.patchTab(newTab.id, { sql: res.ddl });
     } catch (err: any) {
-      newTab.sql = `-- Error fetching DDL: ${err.message || err}`;
+      this.patchTab(newTab.id, { sql: `-- Error fetching DDL: ${err.message || err}` });
     }
     this.saveTabsState();
   }
@@ -1761,9 +1767,9 @@ export class AppState {
     if (!this.activeSessionId) return;
     try {
       const res = await api.getRoutineDDL(this.activeSessionId, routineName, routineType);
-      if (res && res.ddl) newTab.sql = res.ddl;
+      if (res?.ddl) this.patchTab(newTab.id, { sql: res.ddl });
     } catch (err: any) {
-      newTab.sql = `-- Error fetching routine definition: ${err.message || err}`;
+      this.patchTab(newTab.id, { sql: `-- Error fetching routine definition: ${err.message || err}` });
     }
     this.saveTabsState();
   }
@@ -2083,8 +2089,17 @@ export class AppState {
     let sql = (sqlOverride ?? tab.sql ?? '').trim();
     if (!sql) return;
 
+    // Claim the tab before the first await (param dialog, USE switch, safety challenge) so a
+    // second Run click cannot start a parallel execution of the same tab.
+    tab.isExecuting = true;
+    this.commitTab(tab);
+    const releaseClaim = () => {
+      tab.isExecuting = false;
+      this.commitTab(tab);
+    };
+
     const boundSql = await this.promptAndBindSqlParams(sql);
-    if (boundSql === null) return;
+    if (boundSql === null) return releaseClaim();
     sql = boundSql;
 
     // Sync USE <database> statements bidirectionally with active tab DB scope
@@ -2106,7 +2121,7 @@ export class AppState {
     let challengeInput = '';
     if (clientMismatch) {
       const res = await this.promptSafetyChallenge(sql, clientMismatch);
-      if (!res.confirmed) return;
+      if (!res.confirmed) return releaseClaim();
       confirmed = true;
       challengeInput = res.challengeInput;
     }
@@ -2116,7 +2131,6 @@ export class AppState {
     this.activeAbortControllers.set(tab.id, controller);
     this.activeQueryIds.set(tab.id, queryId);
 
-    tab.isExecuting = true;
     tab.isStreaming = true;
     tab.executionStartedAt = performance.now();
     tab.executionElapsedMs = 0;
@@ -2913,7 +2927,7 @@ export class AppState {
     const tabId = this.activeTab?.id || 'default';
     const rowObj = this.activeTab?.activeResult?.rows?.[rIdx];
     const uid = rowObj ? this.getRowUid(rowObj) : rIdx;
-    const key = `${tabId}:${table}:${uid}:${cIdx}`;
+    const key = this.stagedEditKey(table, uid, cIdx, tabId);
     const existing = this.stagedEdits[key];
     this.stagedEdits[key] = {
       tabId,
@@ -2944,14 +2958,16 @@ export class AppState {
         'Confirm Auto-Save'
       );
       if (!ok) {
-        const row = this.activeTab?.activeResult?.rows?.[edit.rIdx];
+        const row = this.tabs.find((t) => t.id === edit.tabId)?.activeResult?.rows?.[edit.rIdx];
         if (row) row[edit.cIdx] = edit.oldVal;
         delete this.stagedEdits[key];
         this.tabs = [...this.tabs];
         return;
       }
     }
-    await this.commitStagedEdits();
+    // The user may have switched tabs while the confirm dialog was open: commit the edit in its
+    // owning tab, not whichever tab is active now.
+    await this.commitStagedEdits(this.tabs.find((t) => t.id === edit.tabId));
   }
 
   setGridEditMode(mode: 'staged' | 'auto') {
@@ -2990,11 +3006,10 @@ export class AppState {
         remaining[key] = item;
       }
     }
-    if (this.activeTab?.stagedDraftRows?.length) {
-      this.activeTab.stagedDraftRows = [];
-    }
+    const tab = this.activeTab;
     this.stagedEdits = remaining;
-    this.tabs = [...this.tabs];
+    // patchTab replaces the tab object, which is also the reactivity signal for the reverted rows.
+    if (tab) this.patchTab(tab.id, { stagedDraftRows: [] });
     this.showToast('Discarded staged changes for active tab', 'info');
   }
 
@@ -3025,8 +3040,8 @@ export class AppState {
     };
   }
 
-  async commitStagedEdits() {
-    await commitStagedEditsAction(this.gridEditsContext());
+  async commitStagedEdits(tab?: EditorTab) {
+    await commitStagedEditsAction(this.gridEditsContext(), tab);
   }
 
   async insertRow(data: Record<string, any>): Promise<boolean> {
@@ -3490,6 +3505,7 @@ export class AppState {
 
       this.stageEdit(tableName, rowIdx, colIdx, colName, pkCol, pkVal, oldVal, newVal, effectiveDb, rowCriteria, pkValues);
       result.rows[rowIdx][colIdx] = newVal;
+      if (tab) this.commitTab(tab);
       this.showToast(`Staged JSON update for '${colName}'`, 'info');
     }
   }

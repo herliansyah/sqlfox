@@ -29,6 +29,7 @@ type ExecuteRequest struct {
 	LockTimeoutSec        int    `json:"lock_timeout_sec,omitempty"`        // Fail-fast session lock timeout (default 3s for DDL)
 	BypassMutationConfirm bool   `json:"bypass_mutation_confirm,omitempty"` // Dev-only session toggle (ADR 0057)
 	TabID                 string `json:"tab_id,omitempty"`                  // Tab-scoped transaction isolation
+	RemoteRequest         bool   `json:"-"`                                 // Server-populated; never trust client JSON
 }
 
 // ExecuteResponse provides the unified outcome of a mutation or buffered query.
@@ -87,6 +88,9 @@ func (s *ActiveSession) Execute(ctx context.Context, req ExecuteRequest) (*Execu
 	if err != nil {
 		return nil, err
 	}
+	if req.RemoteRequest && hasRemoteBlockedHostFileOp(trimmedSQL, s.Environment, s.DriverName, targetDB) {
+		return nil, ErrRemoteHostFileSQLBlocked
+	}
 
 	// 2. Read-Only Enforcement: blocks all destructive operations or any mutation when locked
 	if s.IsReadOnly() && (!isSelect || !allQueries || inspection.IsDestructive) {
@@ -99,15 +103,16 @@ func (s *ActiveSession) Execute(ctx context.Context, req ExecuteRequest) (*Execu
 	if len(stmts) <= 1 && strings.HasPrefix(cleanUpper, "USE ") {
 		dbTarget := strings.TrimSpace(cleanSQL[4:])
 		dbTarget = strings.Trim(strings.TrimRight(dbTarget, "; \t\r\n"), "`'\"")
-		if dbTarget != "" {
-			if err := s.UseDatabase(ctx, dbTarget); err != nil {
-				return nil, err
-			}
-			return &ExecuteResponse{
-				Type:    "exec",
-				Message: fmt.Sprintf("Database changed to %s", dbTarget),
-			}, nil
+		if dbTarget == "" {
+			return nil, errors.New("database name required after USE")
 		}
+		if err := s.UseDatabase(ctx, dbTarget); err != nil {
+			return nil, err
+		}
+		return &ExecuteResponse{
+			Type:    "exec",
+			Message: fmt.Sprintf("Database changed to %s", dbTarget),
+		}, nil
 	}
 
 	// 3. Pre-Execution Row Estimation & Tiered Affirmation Gate (ADR 0057)
@@ -288,7 +293,7 @@ func (s *ActiveSession) Execute(ctx context.Context, req ExecuteRequest) (*Execu
 		}
 	}()
 
-	isMySQLFamily := strings.EqualFold(s.DriverName, "mysql") || strings.EqualFold(s.DriverName, "mariadb")
+	isMySQLFamily := driver.IsMySQLDriver(s.DriverName)
 
 	collectFallbackProfile := func() *driver.QueryProfile {
 		if !req.Profile || s.Session == nil || isMySQLFamily {
@@ -645,48 +650,6 @@ func (s *ActiveSession) Execute(ctx context.Context, req ExecuteRequest) (*Execu
 		Profile:     prof,
 		TxActive:    currentTx != nil,
 	}, nil
-}
-
-// ExecuteStream streams query results line-by-line as NDJSON (ADR 0058).
-// It delivers an immediate micro-chunk (20 rows) for sub-50ms TTFR, followed by batched chunks.
-
-func (s *ActiveSession) Stream(ctx context.Context, sql string, maxRows int) (driver.RowStream, error) {
-	s.mu.Lock()
-	s.LastActive = time.Now()
-	s.mu.Unlock()
-
-	trimmedSQL := strings.TrimSpace(sql)
-	if trimmedSQL == "" {
-		return nil, errors.New("sql query is required")
-	}
-
-	isSelect := driver.IsQueryStatement(trimmedSQL)
-	targetDB := ""
-	if s.Schema() != nil {
-		targetDB = s.Schema().DatabaseName
-	}
-	if targetDB == "" {
-		targetDB = s.GetDatabaseName()
-	}
-	inspection, allQueries, err := inspectAllStatements(trimmedSQL, s.Environment, s.DriverName, targetDB)
-	if err != nil {
-		return nil, err
-	}
-	if s.IsReadOnly() && (!isSelect || !allQueries || inspection.IsDestructive) {
-		return nil, ErrReadOnlySession
-	}
-	if inspection.IsDestructive || inspection.RequiresChallenge {
-		return nil, fmt.Errorf("destructive query cannot be streamed: %s; use query editor with confirmation", inspection.Reason)
-	}
-	if !isSelect || !allQueries {
-		return nil, errors.New("only query statements (SELECT, SHOW, DESCRIBE, EXPLAIN) can be streamed")
-	}
-
-	if maxRows <= 0 {
-		maxRows = 100000
-	}
-
-	return s.queryStreamSafe(ctx, trimmedSQL, maxRows)
 }
 
 // queryStreamSafe enforces ReadOnlySession.QueryStreamReadOnly whenever the session is locked in Read-Only mode.
