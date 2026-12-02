@@ -768,7 +768,7 @@
         pkValues
       );
       result.rows[origIdx][cIdx] = newVal;
-      if (currentTab) appState.patchTab(currentTab.id, { activeResult: currentTab.activeResult });
+      if (currentTab) appState.commitTab(currentTab);
       flashCell(origIdx, cIdx);
     }
     editingCell = null;
