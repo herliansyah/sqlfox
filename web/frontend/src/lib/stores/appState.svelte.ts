@@ -133,9 +133,13 @@ export class AppState {
     this.tabs = this.tabs.map((t) => (t.id === tabId ? { ...t, ...patch } : t));
   }
 
-  /** Replace the tab entry with a shallow copy so $state.raw + $derived(activeTab) sees a new reference. */
+  /** Replace the tab entry (and shallow-copy activeResult) so $state.raw + $derived(activeTab/activeResult) sees new references. */
   commitTab(tab: EditorTab) {
-    this.tabs = this.tabs.map((t) => (t.id === tab.id ? { ...tab } : t));
+    this.tabs = this.tabs.map((t) =>
+      t.id === tab.id
+        ? { ...tab, activeResult: tab.activeResult ? { ...tab.activeResult } : tab.activeResult }
+        : t
+    );
   }
 
   // Staged Edits for Grid CRUD
@@ -2959,10 +2963,11 @@ export class AppState {
         'Confirm Auto-Save'
       );
       if (!ok) {
-        const row = this.tabs.find((t) => t.id === edit.tabId)?.activeResult?.rows?.[edit.rIdx];
+        const owningTab = this.tabs.find((t) => t.id === edit.tabId);
+        const row = owningTab?.activeResult?.rows?.[edit.rIdx];
         if (row) row[edit.cIdx] = edit.oldVal;
         delete this.stagedEdits[key];
-        this.tabs = [...this.tabs];
+        if (owningTab) this.commitTab(owningTab);
         return;
       }
     }
@@ -3009,8 +3014,13 @@ export class AppState {
     }
     const tab = this.activeTab;
     this.stagedEdits = remaining;
-    // patchTab replaces the tab object, which is also the reactivity signal for the reverted rows.
-    if (tab) this.patchTab(tab.id, { stagedDraftRows: [] });
+    // Shallow-copy activeResult so $derived(activeTab?.activeResult) sees a new reference for reverted rows.
+    if (tab) {
+      this.patchTab(tab.id, {
+        stagedDraftRows: [],
+        ...(tab.activeResult ? { activeResult: { ...tab.activeResult } } : {}),
+      });
+    }
     this.showToast('Discarded staged changes for active tab', 'info');
   }
 
