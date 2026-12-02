@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.20.2] - 2026-12-02
+
 ### Security
 
 - **Remote SQLite filesystem attach/vacuum hard-block** (`internal/server/`): Hard-blocked `ATTACH DATABASE`, `DETACH DATABASE`, and `VACUUM INTO` for remote requests across query execution, streaming, script import, and structure sync apply handlers, returning HTTP 403 (#161, #163).

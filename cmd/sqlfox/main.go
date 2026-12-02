@@ -31,7 +31,7 @@ import (
 )
 
 // Version is populated at build time via -ldflags "-X main.Version=..."
-var Version = "v0.20.1"
+var Version = "v0.20.2"
 
 func main() {
 	cli.Version = Version
