@@ -7,15 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [v0.20.1] - 2026-11-26
+### Security
 
-## [v0.20.1] - 2026-11-26
+- **Remote SQLite filesystem attach/vacuum hard-block** (`internal/server/`): Hard-blocked `ATTACH DATABASE`, `DETACH DATABASE`, and `VACUUM INTO` for remote requests across query execution, streaming, script import, and structure sync apply handlers, returning HTTP 403 (#161, #163).
+- **Cloud sync dial-time SSRF guard** (`internal/netguard/`, `internal/vault/cloud_sync.go`): Extracted a shared dial-time IP validator and applied it to GitHub cloud sync HTTP clients, blocking remote callers from dialing loopback endpoints (#161).
+- **Atomic vault import validation & SSL partial-update endpoint checks** (`internal/vault/`, `internal/server/`): Validated decrypted connection records and AI endpoints inside a single SQLite transaction before writing imported vaults, and prevented stored SSL credentials from persisting when a partial connection update changes host, port, or driver (#161).
+- **AI prompt redaction, masking collision prevention & legacy key cleanup** (`internal/ai/`, `web/frontend/`): Applied literal redaction and identifier masking to user prompts and custom instructions while avoiding case-insensitive fallback collisions, and always removed legacy `sqlfox_ai_config` from `localStorage` during migration (#161).
+- **Expanded SQL audit log password redaction** (`internal/server/`): Masked PostgreSQL `WITH [UN]ENCRYPTED PASSWORD` / `PASSWORD`, MySQL `IDENTIFIED WITH <plugin> BY|AS`, and `PASSWORD(...)` literals in audit logs (#161).
+- **Release signing enforcement** (`.github/workflows/`): Enforced `SQLFOX_MANIFEST_SIGNING_KEY` and `SQLFOX_MANIFEST_SIGNING_PUBKEY` presence in release builds and passed the signing public key to multi-arch Docker builds (#161).
 
 ### Fixed
 
-- **Root test scripts esbuild resolution & Windows CI failures** (`scripts/test-cell-constraints.mjs`, `scripts/test-svelte-codemirror.mjs`): Resolve esbuild from frontend `node_modules` instead of root, fixing test failures on Windows CI and in environments without a root-level esbuild (#160).
+- **Inline cell edit reactivity & discard revert** (`web/frontend/src/lib/stores/appState.svelte.ts`, `web/frontend/src/lib/components/grid/VirtualGrid.svelte`): Shallow-copied `activeResult` in `commitTab` and `discardStagedEdits` so Svelte 5 `$state.raw` / `$derived` updates reliably after inline edits, cancelled auto-save, and discarded staged edits (#164).
+- **CodeMirror CRLF selection bounds, EXPLAIN status codes, schema timeout & ResizeObserver telemetry** (`web/frontend/`, `internal/driver/`, `internal/server/`): Normalized CRLF line endings before computing CodeMirror 6 selection ranges, mapped invalid SQL in `EXPLAIN` queries to HTTP 400 (and timeouts/cancellations to 504/408), raised fast-catalog timeout returning HTTP 504 on deadline, and ignored benign `ResizeObserver loop` client telemetry errors (#162).
+- **Staged-edit keys, cross-tab isolation & table viewer reactivity** (`web/frontend/`): Unified staged-edit keys via `AppState.stagedEditKey()`, scoped staged counts and auto-commit rollbacks/commits to the owning tab, guarded against double query execution, routed `$state.raw` tab mutations (including table mode switches and JSON cell writes) through `patchTab`/`commitTab`, added modal focus traps, refined PostgreSQL DDL diffing, and handled dollar-quoted SQL parameters (#161).
+- **Premature EOF detection in transfer & SQL script streams** (`web/frontend/`): Required terminal stream events before resolving `streamDataTransfer` and `streamRunSqlScript`, throwing an explicit error on empty or truncated streams (#161).
+- **Server session safety, SQLite single-conn deadlock & multi-statement `USE`** (`internal/driver/`, `internal/server/`, `internal/vault/`): Avoided `ExecScriptConn` deadlocks on single-connection SQLite pools during nested pre-DDL backups, handled `USE` statements in multi-statement batches without failing on PostgreSQL/SQLite, preserved omitted fields on partial `PUT /api/ai/profiles/{id}` updates, separated filter bind args in table row count queries, surfaced `db://` runbook notes in AI table context, preserved prefixed remote notes on fresh-machine cloud sync, fixed sync DB context / PostgreSQL table qualification / in-flight guards for CSV import and data sync, and reset active sessions and read-only cache on connection save (#161).
+- **Windows JSON path escaping in remote SQL security test** (`internal/server/boost_server_security_test.go`): Used `json.Marshal` instead of `fmt.Sprintf` when building test payloads with filesystem paths (#163).
 
-## [v0.20.0] - 2026-11-26
+### Changed
+
+- **Documentation refresh & code cleanup** (`README.md`, `README_ID.md`, `ARCHITECTURE.md`, `SECURITY.md`, `docs/`, `internal/driver/`, `scripts/release.sh`): Simplified and streamlined README and user guide phrasing, added rotating log documentation, centralized driver type helpers (`IsPgDriver`, `IsSqliteDriver`, `IsMySQLDriver`), removed dead code, and added `go test ./web/...` verification after web bundle rebuilds in `scripts/release.sh` (#161).
 
 ## [v0.20.1] - 2026-11-26
 
